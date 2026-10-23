@@ -252,3 +252,4 @@ eval_results.json
 
 # deep eval
 .deepeval/
+.vector_db/

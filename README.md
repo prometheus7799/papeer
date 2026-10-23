@@ -131,10 +131,11 @@ Two consequences worth planning around:
   to new users` means exactly this; the fix is picking a current model, not
   debugging your key.
 - **`evaluate.py` is quota-hungry.** Five metrics per test case, each an LLM
-  judge call, on top of the RAG calls. It runs at concurrency 2 with a 10-second
-  throttle to stay inside the free tier; a full run over a few dozen goldens can
-  still exhaust a day's quota. Raise `MAX_CONCURRENT` and lower
-  `THROTTLE_SECONDS` once you're on a paid key.
+  judge call, on top of the RAG calls. The free tier also caps each model at 15
+  requests per minute, so the app and the judge share one limiter set to
+  `REQUESTS_PER_MINUTE = 12`, and the judge waits out any 429 for the delay the
+  API asks for. A 10-question run takes about 25 minutes. Raise
+  `REQUESTS_PER_MINUTE` and `MAX_CONCURRENT` once you're on a paid key.
 
 ---
 
@@ -243,7 +244,27 @@ PAPEER_EVAL_PDF=path/to/your-paper.pdf uv run python evaluate.py
 - On first run, synthetic golden test cases are generated from that PDF and cached to `goldens.json`
 - Results are written to `eval_results.json` with per-test metric scores, pass/fail status, and failure reasons
 - Subsequent runs reuse cached goldens unless `goldens.json` is deleted
-- Both the judge and the golden synthesizer are passed an explicit `GeminiModel`. DeepEval defaults to OpenAI when handed a bare model string, and would demand an `OPENAI_API_KEY` that this project no longer uses
+- Both the judge and the golden synthesizer are passed an explicit `GeminiModel`. DeepEval defaults to OpenAI when handed a bare model string, and would demand an `OPENAI_API_KEY` that this project no longer uses. Context construction has its own critic model and embedder settings that also default to OpenAI, so those get the Gemini judge and a wrapper around the app's cached Gemini embeddings
+- Golden generation needs `chromadb` (a dev dependency, so the Docker image stays lean)
+- The PDF's file name may contain only letters, digits, `.`, `_` and `-`. DeepEval names a Chroma collection after the file, and any other character makes generation silently produce zero goldens; `evaluate.py` now stops with an error instead
+
+### Latest results
+
+23 Oct 2026, `gemini-3.5-flash-lite` as both app model and judge, 10 goldens synthesized from
+*On Calibration of Modern Neural Networks* (Guo et al., ICML 2017):
+
+| Metric | Mean | Passed (≥ 0.7) |
+|---|---|---|
+| Faithfulness | 1.000 | 10 / 10 |
+| Contextual Recall | 1.000 | 10 / 10 |
+| Answer Relevancy | 0.932 | 10 / 10 |
+| Contextual Precision | 0.851 | 8 / 10 |
+| Contextual Relevancy | 0.581 | 4 / 10 |
+
+Every query used all three retrieval rounds, and deduplication dropped 55% of the
+chunks those rounds returned (130 returned, 58 kept). Contextual relevancy is the weak
+spot: the right passages are retrieved (recall 1.0), but extra rounds add loosely related
+ones around them. Ten goldens is a small sample, so read these as indicative.
 
 ---
 

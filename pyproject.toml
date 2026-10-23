@@ -34,3 +34,8 @@ package = false
 
 [tool.ruff]
 line-length = 100
+
+[dependency-groups]
+dev = [
+    "chromadb>=1.5.9",
+]
