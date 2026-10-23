@@ -1,0 +1,8 @@
+# Normalize to LF in the repository regardless of the checkout platform. The
+# image builds on Linux, so CRLF sneaking into anything shell-executed would
+# break it in ways that are painful to diagnose.
+* text=auto eol=lf
+
+# Binary — never touch these.
+*.png binary
+*.pdf binary
