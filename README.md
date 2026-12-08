@@ -97,6 +97,13 @@ Tunables — model names, chunk sizes, retrieval limits — all live in
 [`backend/config.py`](backend/config.py). Model names can also be overridden
 per-deployment with `PAPEER_CHAT_MODEL` / `PAPEER_EVAL_MODEL`.
 
+The unit tests need no API keys and no network: model calls are scripted, and
+Qdrant and Tavily are stubbed out.
+
+```bash
+uv run pytest
+```
+
 ---
 
 ## Required API Keys
@@ -175,10 +182,9 @@ User Query
     │
     ├── direct_answer ──────────────────────────► Generate Answer
     │
-    ├── retrieve ──► Agent (retriever + web tools) ──► Relevancy Check
-    │                        │                              │
-    │                        │◄── Query Rewrite (once) ─────┘
-    │                        └──────────────────────────────► Generate Answer
+    ├── retrieve ──► Agent ⇄ Tools (max 3 rounds) ──► Relevancy Check ──► Generate Answer
+    │                  ▲                                    │
+    │                  └────── Query Rewrite (once) ◄───────┘
     │
     └── verify_claim ──► Web Search + ArXiv Search ──► Verdict + Paper Links
 ```
@@ -204,7 +210,7 @@ User Query
 
 | Constraint | Why |
 |---|---|
-| **Max 3 retrieval tool calls** | `MAX_RETRIEVAL_ATTEMPTS` caps how many tool calls the agent may make per turn, so an ambiguous query can't burn tokens indefinitely. Enforced by stripping `tool_calls` off the response at the cap — see below for why binding no tools isn't enough |
+| **Max 3 retrieval rounds** | `MAX_RETRIEVAL_ATTEMPTS` caps how many rounds of tool calls the agent may make per turn, so an ambiguous query can't burn tokens indefinitely. Enforced by stripping `tool_calls` off the response at the cap — see below for why binding no tools isn't enough. A capped turn still goes through the relevancy check |
 | **The cap is enforced on the message, not the binding** | The obvious implementation — swap in a model with no tools bound — is provider-dependent and silently fails on Gemini, which keeps emitting `functionCall` parts once the history contains them, and `ToolNode` executes them because it owns the tools regardless of the binding. Observed looping 36 times against a cap of 3. Rewriting the message is provider-neutral, and rewriting rather than routing around the calls keeps history valid: an `AIMessage` whose `tool_calls` have no matching `ToolMessage` corrupts the checkpoint for every later turn in that session |
 | **One query rewrite** | If the relevancy check rejects the retrieved chunks, the query is rewritten and retried exactly once (`MAX_QUERY_REWRITES`). A second rewrite rarely rescues a query and doubles the wait |
 | **Chunk size 1000 / overlap 200** | Balances retrieval precision (smaller = more focused) against context preservation across chunk boundaries. The 200-char overlap ensures sentences split across chunks are still retrievable |
@@ -214,7 +220,7 @@ User Query
 | **Claim verification uses two searches** | A general web search catches blog posts and news; an `arxiv.org`-targeted search catches academic superseding work. One search alone misses one of these two important source types |
 | **`k=4` default retrieval chunks** | Balances context richness against prompt length. Too few chunks miss relevant content; too many dilute focus and increase cost |
 | **Max 20 chunks in the answer prompt** | `MAX_ANSWER_DOCS`. Several retrieval rounds accumulate more context than an answer needs; chunks arrive in relevance order, so the tail is mostly noise that costs latency and tokens |
-| **Retrieved chunks are deduplicated** | Successive rounds re-surface the same top chunks. Without dedup one turn was observed carrying 295 docs covering only 102 distinct chunks — every copy paid for again in the prompt |
+| **Retrieved chunks are deduplicated** | Successive rounds re-surface the same top chunks. Without dedup one turn was observed carrying 295 docs covering only 102 distinct chunks — every copy paid for again in the prompt. The dedup is the `retrieved_docs` reducer, so when the model makes two tool calls in one message their results merge instead of colliding |
 
 ---
 
@@ -265,6 +271,9 @@ Every query used all three retrieval rounds, and deduplication dropped 55% of th
 chunks those rounds returned (130 returned, 58 kept). Contextual relevancy is the weak
 spot: the right passages are retrieved (recall 1.0), but extra rounds add loosely related
 ones around them. Ten goldens is a small sample, so read these as indicative.
+
+This run predates the fix that sends capped turns through the relevancy check.
+All ten turns hit the cap, so none of them were relevancy-checked or rewritten.
 
 ---
 

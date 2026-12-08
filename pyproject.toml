@@ -35,6 +35,13 @@ package = false
 [tool.ruff]
 line-length = 100
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+# deepeval installs a pytest plugin whose import sends a telemetry request.
+# The unit tests are meant to run offline, and none of them use deepeval.
+addopts = "-p no:deepeval"
+
 [dependency-groups]
 dev = [
     "chromadb>=1.5.9",

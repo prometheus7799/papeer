@@ -30,7 +30,7 @@ warnings.filterwarnings("ignore", message="The default value of `allowed_objects
 from langgraph.checkpoint.sqlite import SqliteSaver  # noqa: E402
 from langgraph.graph import END, MessagesState, StateGraph  # noqa: E402
 from langgraph.prebuilt import InjectedState, ToolNode, tools_condition  # noqa: E402
-from langgraph.types import Command  # noqa: E402
+from langgraph.types import Command, Overwrite  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
 from backend import prompts, web
@@ -52,11 +52,33 @@ from backend.vector_store import search as vectorstore_search
 llm = chat_model()
 
 
+def _merge_docs(current: list | None, new: list[Document]) -> list[Document]:
+    """Reducer for `retrieved_docs`: append only chunks not yet collected this turn.
+
+    Successive retrieval rounds re-surface the same top chunks, and every copy
+    is paid for again in the answer prompt — one observed turn carried 295 docs
+    covering 102 distinct chunks.
+
+    Merging here rather than inside each tool is also what makes parallel tool
+    calls safe. Two calls in one AIMessage run in the same step, and without a
+    reducer LangGraph rejects the second write to the key (InvalidUpdateError).
+    """
+    merged = list(current or [])
+    seen = {doc.page_content for doc in merged}
+    for doc in new:
+        if doc.page_content not in seen:
+            seen.add(doc.page_content)
+            merged.append(doc)
+    return merged
+
+
 class RAGState(MessagesState):
     session_id: str
     query: str
     route: str | None
-    retrieved_docs: list[Document]
+    # Tools write only their new chunks; the reducer merges them in. Clearing
+    # the key takes Overwrite([]) — a plain [] merges in as "nothing new".
+    retrieved_docs: Annotated[list[Document], _merge_docs]
     retrieval_attempts: int
     claim_verdict: str | None
     claim_source: str | None
@@ -73,7 +95,9 @@ def initial_state(query: str, session_id: str) -> dict:
         "session_id": session_id,
         "query": query,
         "route": None,
-        "retrieved_docs": [],
+        # Otherwise the reducer would carry the previous turn's chunks over
+        # from the checkpoint.
+        "retrieved_docs": Overwrite([]),
         "retrieval_attempts": 0,
         "claim_verdict": None,
         "claim_source": None,
@@ -99,28 +123,11 @@ class WebSearchInput(BaseModel):
     )
 
 
-def _merge_docs(current: list | None, new: list[Document]) -> list[Document]:
-    """Append only chunks we haven't already collected this turn.
-
-    Successive retrieval rounds re-surface the same top chunks, and every copy
-    is paid for again in the answer prompt — one observed turn carried 295 docs
-    covering 102 distinct chunks.
-    """
-    merged = list(current or [])
-    seen = {doc.page_content for doc in merged}
-    for doc in new:
-        if doc.page_content not in seen:
-            seen.add(doc.page_content)
-            merged.append(doc)
-    return merged
-
-
 @tool(args_schema=RetrieverInput)
 def retrieve_from_vectorstore(
     query: str,
     k: int,
     session_id: Annotated[str, InjectedState("session_id")],
-    current_docs: Annotated[list, InjectedState("retrieved_docs")],
     tool_call_id: Annotated[str, InjectedToolCallId],
 ) -> list:
     """Search the uploaded research paper vector store for relevant passages."""
@@ -129,7 +136,7 @@ def retrieve_from_vectorstore(
         return [ToolMessage("No relevant documents found in the vector store.", tool_call_id=tool_call_id)]
     return [
         ToolMessage(f"Retrieved {len(docs)} chunk(s) from the vector store.", tool_call_id=tool_call_id),
-        Command(update={"retrieved_docs": _merge_docs(current_docs, docs)}),
+        Command(update={"retrieved_docs": docs}),
     ]
 
 
@@ -137,7 +144,6 @@ def retrieve_from_vectorstore(
 def web_search(
     optimized_query: str,
     max_results: int,
-    current_docs: Annotated[list, InjectedState("retrieved_docs")],
     tool_call_id: Annotated[str, InjectedToolCallId],
 ) -> list:
     """Search the web for current or supplementary information using Tavily."""
@@ -154,14 +160,15 @@ def web_search(
     ]
     return [
         ToolMessage(f"Found {len(web_docs)} web result(s) for: {optimized_query}", tool_call_id=tool_call_id),
-        Command(update={"retrieved_docs": _merge_docs(current_docs, web_docs)}),
+        Command(update={"retrieved_docs": web_docs}),
     ]
 
 
 RETRIEVAL_TOOLS = [retrieve_from_vectorstore, web_search]
-# No parallel_tool_calls flag here — Gemini's API rejects it outright. One tool
-# per turn is instead requested in the RETRIEVAL_AGENT prompt; ToolNode copes
-# fine if the model ignores that and emits several.
+# No parallel_tool_calls flag here — Gemini's API rejects it outright. The
+# RETRIEVAL_AGENT prompt asks for one tool per turn, but nothing enforces that:
+# when the model emits several calls in one message, ToolNode runs them in the
+# same step and the retrieved_docs reducer merges what they return.
 retrieval_llm = llm.bind_tools(RETRIEVAL_TOOLS)
 
 
@@ -239,11 +246,12 @@ def query_rewrite_node(state: RAGState) -> dict:
         ]
     )
     rewritten = message_text(response).strip()
-    # Reset the retrieval budget so the rewritten query gets a fair shot.
+    # Reset the retrieval budget so the rewritten query gets a fair shot, and
+    # drop the chunks the relevancy check just rejected.
     return {
         "messages": [HumanMessage(content=rewritten)],
         "query": rewritten,
-        "retrieved_docs": [],
+        "retrieved_docs": Overwrite([]),
         "retrieval_attempts": 0,
         "rewrite_count": state.get("rewrite_count", 0) + 1,
         "is_relevant": None,
@@ -390,8 +398,10 @@ def after_agent(state: RAGState) -> str:
     # AIMessage with unmatched tool_calls in the checkpointer — see agent_node.
     if tools_condition(state) == "tools":
         return "retrieval"
-    if state.get("retrieval_attempts", 0) >= MAX_RETRIEVAL_ATTEMPTS:
-        return "generate_answer"
+    # Capped turns go through the relevancy check too. The cap needs no branch
+    # here: agent_node strips tool calls at the cap, so no further round can
+    # start. Routing capped turns straight to the answer skipped the check for
+    # every turn that used all its rounds — all ten in the last evaluation.
     return "relevancy_check"
 
 
@@ -429,11 +439,7 @@ def build_graph(db_path: str = CHECKPOINT_DB):
     graph.add_conditional_edges(
         "agent_node",
         after_agent,
-        {
-            "retrieval": "retrieval",
-            "relevancy_check": "relevancy_check",
-            "generate_answer": "generate_answer",
-        },
+        {"retrieval": "retrieval", "relevancy_check": "relevancy_check"},
     )
     graph.add_conditional_edges(
         "relevancy_check",
